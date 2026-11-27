@@ -131,7 +131,7 @@ jobs:
                   [a for a in assets if a["name"].lower().endswith(".apk")],
                   key=lambda a: a["name"].lower(),
               )
-              firma = "|".join("%s:%s:%s" % (a["name"], a["size"], a.get("updatedAt", "")) for a in apk_assets)
+              firma = "v2|" + "|".join("%s:%s:%s" % (a["name"], a["size"], a.get("updatedAt", "")) for a in apk_assets)
 
               old = None
               r = gh("release", "download", TAG, "--pattern", "catalogo.json", "--dir", WORK, "--clobber", check=False)
@@ -184,6 +184,7 @@ jobs:
                       "file": name,
                       "size": a["size"],
                       "icon": icon_name,
+                      "added": a.get("createdAt", ""),
                   }
                   print("OK: %s -> %s %s (%s)" % (name, data["label"], data["versionName"], pkg))
 
