@@ -24,17 +24,27 @@ jobs:
       GH_REPO: ${{ github.repository }}
       FORCE: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
+      - name: Preparar herramientas de imagen
+        run: python3 -m pip install --quiet --break-system-packages pillow || sudo apt-get install -y python3-pil || true
+
       - name: Generar catalogo
         run: |
           python3 - <<'PYEOF'
           import datetime
           import glob
+          import io
           import json
           import os
           import re
           import subprocess
           import sys
           import zipfile
+
+          try:
+              from PIL import Image, ImageDraw
+          except Exception:
+              Image = None
+              ImageDraw = None
 
           TAG = "apps"
           FORCE = os.environ.get("FORCE", "") == "true"
@@ -124,6 +134,80 @@ jobs:
               return cands[0][1] if cands else None
 
 
+          IMG_EXT = (".png", ".webp")
+
+
+          def density_rank(n):
+              for i, d in enumerate(DENSITY_ORDER):
+                  if d in n:
+                      return i
+              return 99
+
+
+          def best_named(zf, pred, by_size=False):
+              """Busca la mejor imagen de res/ cuyo nombre (sin extension) cumpla pred."""
+              cands = []
+              for n in zf.namelist():
+                  if not (n.startswith("res/") and n.lower().endswith(IMG_EXT)):
+                      continue
+                  b = os.path.splitext(os.path.basename(n))[0].lower()
+                  if pred(b):
+                      size = zf.getinfo(n).file_size
+                      cands.append(((-size, density_rank(n)) if by_size else (density_rank(n), -size), n))
+              cands.sort()
+              return cands[0][1] if cands else None
+
+
+          def compose_adaptive(zf, base):
+              """Une las capas de un icono adaptable (fondo + primer plano) en una sola imagen."""
+              if Image is None:
+                  return None
+              base = base.lower()
+              fg = best_named(zf, lambda b: b.startswith(base) and "foreground" in b)
+              if not fg:
+                  return None
+              bg = best_named(zf, lambda b: b.startswith(base) and "background" in b)
+              size = 432
+              fgi = Image.open(io.BytesIO(zf.read(fg))).convert("RGBA").resize((size, size))
+              if bg:
+                  canvas = Image.open(io.BytesIO(zf.read(bg))).convert("RGBA").resize((size, size))
+              else:
+                  canvas = Image.new("RGBA", (size, size), (76, 29, 149, 255))
+              canvas.alpha_composite(fgi)
+              m = int(size * 0.1667)
+              canvas = canvas.crop((m, m, size - m, size - m)).resize((192, 192))
+              mask = Image.new("L", (192, 192), 0)
+              ImageDraw.Draw(mask).rounded_rectangle([0, 0, 191, 191], radius=44, fill=255)
+              canvas.putalpha(mask)
+              buf = io.BytesIO()
+              canvas.save(buf, "PNG")
+              return buf.getvalue()
+
+
+          def choose_icon(zf, icon_paths):
+              """Devuelve (bytes, extension) con la mejor imagen que se pueda sacar del APK, o None."""
+              inner = pick_icon(zf, icon_paths)
+              if inner:
+                  return zf.read(inner), os.path.splitext(inner)[1].lower()
+              if icon_paths:
+                  base = os.path.splitext(os.path.basename(icon_paths[0]))[0]
+                  try:
+                      composed = compose_adaptive(zf, base)
+                  except Exception:
+                      composed = None
+                  if composed:
+                      return composed, ".png"
+              generic = best_named(
+                  zf, lambda b: b in ("icon", "app_icon", "appicon", "ic_launcher", "ic_app", "logo", "app_logo"), by_size=True
+              )
+              if generic:
+                  return zf.read(generic), os.path.splitext(generic)[1].lower()
+              banner = best_named(zf, lambda b: "banner" in b, by_size=True)
+              if banner:
+                  return zf.read(banner), os.path.splitext(banner)[1].lower()
+              return None
+
+
           def main():
               info = json.loads(gh("release", "view", TAG, "--json", "assets").stdout)
               assets = info["assets"]
@@ -131,7 +215,7 @@ jobs:
                   [a for a in assets if a["name"].lower().endswith(".apk")],
                   key=lambda a: a["name"].lower(),
               )
-              firma = "v2|" + "|".join("%s:%s:%s" % (a["name"], a["size"], a.get("updatedAt", "")) for a in apk_assets)
+              firma = "v3|" + "|".join("%s:%s:%s" % (a["name"], a["size"], a.get("updatedAt", "")) for a in apk_assets)
 
               old = None
               r = gh("release", "download", TAG, "--pattern", "catalogo.json", "--dir", WORK, "--clobber", check=False)
@@ -147,7 +231,7 @@ jobs:
 
               aapt2 = find_aapt2()
               best = {}
-              icon_files = {}
+              failures = 0
               for a in apk_assets:
                   name = a["name"]
                   gh("release", "download", TAG, "--pattern", name, "--dir", WORK + "/apks", "--clobber")
@@ -159,6 +243,7 @@ jobs:
                       data = parse_badging(out.stdout, os.path.splitext(name)[0])
                   except Exception as e:
                       print("AVISO: no se puede leer %s (%s). Se ignora." % (name, e))
+                      failures += 1
                       continue
                   pkg = data["package"]
                   if pkg in best and best[pkg]["versionCode"] >= data["versionCode"]:
@@ -167,12 +252,12 @@ jobs:
                   icon_name = None
                   try:
                       with zipfile.ZipFile(path) as zf:
-                          inner = pick_icon(zf, data["icons"])
-                          if inner:
-                              ext = os.path.splitext(inner)[1].lower()
+                          found = choose_icon(zf, data["icons"])
+                          if found:
+                              raw, ext = found
                               icon_name = "icon_%s%s" % (pkg, ext)
                               with open(os.path.join(WORK, "icons", icon_name), "wb") as f:
-                                  f.write(zf.read(inner))
+                                  f.write(raw)
                   except Exception as e:
                       print("AVISO: sin icono para %s (%s)" % (name, e))
                       icon_name = None
@@ -194,10 +279,31 @@ jobs:
                   if os.path.basename(pkg_old_icon) not in used_icons:
                       os.remove(pkg_old_icon)
 
+              # Memoria: apps que alguna vez estuvieron en la tienda y ya no estan
+              current = set(e["package"] for e in entries)
+              previous_apps = {}
+              previous_retired = {}
+              if old:
+                  for e in old.get("apps", []):
+                      previous_apps[e["package"]] = e.get("label", e["package"])
+                  for e in old.get("retiradas", []):
+                      previous_retired[e["package"]] = e.get("label", e["package"])
+              remembered = dict(previous_retired)
+              if failures == 0:
+                  remembered.update(previous_apps)
+              else:
+                  print("AVISO: hubo APK ilegibles; por seguridad no se marcan apps nuevas como retiradas en esta pasada.")
+              retiradas = [
+                  {"package": p, "label": l}
+                  for p, l in sorted(remembered.items(), key=lambda kv: kv[1].lower())
+                  if p not in current
+              ]
+
               catalog = {
                   "generado": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                   "firma": firma,
                   "apps": entries,
+                  "retiradas": retiradas,
               }
               with open(WORK + "/catalogo.json", "w", encoding="utf-8") as f:
                   json.dump(catalog, f, ensure_ascii=False, indent=1)
@@ -208,7 +314,7 @@ jobs:
                   if a["name"].startswith("icon_") and a["name"] not in used_icons:
                       gh("release", "delete-asset", TAG, a["name"], "-y", check=False)
               gh("release", "upload", TAG, WORK + "/catalogo.json", "--clobber")
-              print("Catálogo actualizado con %d aplicaciones." % len(entries))
+              print("Catálogo actualizado con %d aplicaciones y %d retiradas." % (len(entries), len(retiradas)))
 
 
           if __name__ == "__main__":
