@@ -1,0 +1,215 @@
+name: Actualizar catalogo
+
+# Se ejecuta solo cuando cambias algo en la release "apps",
+# cada hora por si acaso, y a mano con el boton "Run workflow".
+on:
+  release:
+    types: [published, edited, created, released]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalogo
+  cancel-in-progress: false
+
+jobs:
+  catalogo:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - name: Generar catalogo
+        run: |
+          python3 - <<'PYEOF'
+          import datetime
+          import glob
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import zipfile
+
+          TAG = "apps"
+          FORCE = os.environ.get("FORCE", "") == "true"
+          WORK = "work"
+          os.makedirs(WORK + "/apks", exist_ok=True)
+          os.makedirs(WORK + "/icons", exist_ok=True)
+
+
+          def gh(*args, check=True):
+              r = subprocess.run(["gh"] + list(args), capture_output=True, text=True)
+              if check and r.returncode != 0:
+                  print(r.stdout)
+                  print(r.stderr)
+                  raise SystemExit("Ha fallado: gh " + " ".join(args))
+              return r
+
+
+          DENSITY_ORDER = ["xxxhdpi", "xxhdpi", "xhdpi", "hdpi", "mdpi", "ldpi", "nodpi", "anydpi"]
+
+
+          def find_aapt2():
+              sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/usr/local/lib/android/sdk"
+              found = glob.glob(sdk + "/build-tools/*/aapt2")
+
+              def key(p):
+                  ver = p.split("/")[-2]
+                  return [int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", ver)]
+
+              found.sort(key=key)
+              if not found:
+                  raise SystemExit("No se encuentra aapt2 en el sistema de GitHub")
+              return found[-1]
+
+
+          def parse_badging(text, fallback_name):
+              m = re.search(r"^package: name='([^']+)'", text, re.M)
+              if not m:
+                  raise ValueError("sin paquete")
+              pkg = m.group(1)
+              vc = re.search(r"versionCode='(\d+)'", text)
+              vn = re.search(r"versionName='([^']*)'", text)
+              label = None
+              m = re.search(r"^application-label-es[^:]*:'(.*)'$", text, re.M)
+              if m:
+                  label = m.group(1)
+              if not label:
+                  m = re.search(r"^application-label:'(.*)'$", text, re.M)
+                  if m:
+                      label = m.group(1)
+              if not label:
+                  m = re.search(r"^application: label='([^']*)'", text, re.M)
+                  if m:
+                      label = m.group(1)
+              if not label:
+                  label = fallback_name
+              icons = [(int(d), p) for d, p in re.findall(r"^application-icon-(\d+):'([^']+)'$", text, re.M)]
+              icons.sort(reverse=True)
+              return {
+                  "package": pkg,
+                  "versionCode": int(vc.group(1)) if vc else 0,
+                  "versionName": vn.group(1) if vn else "",
+                  "label": label.strip(),
+                  "icons": [p for _, p in icons],
+              }
+
+
+          def pick_icon(zf, icon_paths):
+              for p in icon_paths:
+                  if p.lower().endswith((".png", ".webp")):
+                      return p
+              if not icon_paths:
+                  return None
+              base = os.path.splitext(os.path.basename(icon_paths[0]))[0]
+              cands = []
+              for n in zf.namelist():
+                  if not n.startswith("res/"):
+                      continue
+                  b, e = os.path.splitext(os.path.basename(n))
+                  if b == base and e.lower() in (".png", ".webp"):
+                      rank = 99
+                      for i, d in enumerate(DENSITY_ORDER):
+                          if d in n:
+                              rank = i
+                              break
+                      cands.append((rank, n))
+              cands.sort()
+              return cands[0][1] if cands else None
+
+
+          def main():
+              info = json.loads(gh("release", "view", TAG, "--json", "assets").stdout)
+              assets = info["assets"]
+              apk_assets = sorted(
+                  [a for a in assets if a["name"].lower().endswith(".apk")],
+                  key=lambda a: a["name"].lower(),
+              )
+              firma = "|".join("%s:%s:%s" % (a["name"], a["size"], a.get("updatedAt", "")) for a in apk_assets)
+
+              old = None
+              r = gh("release", "download", TAG, "--pattern", "catalogo.json", "--dir", WORK, "--clobber", check=False)
+              if r.returncode == 0 and os.path.exists(WORK + "/catalogo.json"):
+                  try:
+                      with open(WORK + "/catalogo.json", encoding="utf-8") as f:
+                          old = json.load(f)
+                  except Exception:
+                      old = None
+              if old and old.get("firma") == firma and not FORCE:
+                  print("Sin cambios en las aplicaciones. No hace falta regenerar el catálogo.")
+                  return
+
+              aapt2 = find_aapt2()
+              best = {}
+              icon_files = {}
+              for a in apk_assets:
+                  name = a["name"]
+                  gh("release", "download", TAG, "--pattern", name, "--dir", WORK + "/apks", "--clobber")
+                  path = os.path.join(WORK, "apks", name)
+                  try:
+                      out = subprocess.run([aapt2, "dump", "badging", path], capture_output=True, text=True)
+                      if out.returncode != 0:
+                          raise ValueError(out.stderr.strip()[:200])
+                      data = parse_badging(out.stdout, os.path.splitext(name)[0])
+                  except Exception as e:
+                      print("AVISO: no se puede leer %s (%s). Se ignora." % (name, e))
+                      continue
+                  pkg = data["package"]
+                  if pkg in best and best[pkg]["versionCode"] >= data["versionCode"]:
+                      print("AVISO: %s es una versión más antigua de %s, se ignora. Bórrala de la release." % (name, pkg))
+                      continue
+                  icon_name = None
+                  try:
+                      with zipfile.ZipFile(path) as zf:
+                          inner = pick_icon(zf, data["icons"])
+                          if inner:
+                              ext = os.path.splitext(inner)[1].lower()
+                              icon_name = "icon_%s%s" % (pkg, ext)
+                              with open(os.path.join(WORK, "icons", icon_name), "wb") as f:
+                                  f.write(zf.read(inner))
+                  except Exception as e:
+                      print("AVISO: sin icono para %s (%s)" % (name, e))
+                      icon_name = None
+                  best[pkg] = {
+                      "package": pkg,
+                      "label": data["label"],
+                      "versionName": data["versionName"],
+                      "versionCode": data["versionCode"],
+                      "file": name,
+                      "size": a["size"],
+                      "icon": icon_name,
+                  }
+                  print("OK: %s -> %s %s (%s)" % (name, data["label"], data["versionName"], pkg))
+
+              entries = sorted(best.values(), key=lambda e: e["label"].lower())
+              used_icons = set(e["icon"] for e in entries if e["icon"])
+              for pkg_old_icon in glob.glob(WORK + "/icons/*"):
+                  if os.path.basename(pkg_old_icon) not in used_icons:
+                      os.remove(pkg_old_icon)
+
+              catalog = {
+                  "generado": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  "firma": firma,
+                  "apps": entries,
+              }
+              with open(WORK + "/catalogo.json", "w", encoding="utf-8") as f:
+                  json.dump(catalog, f, ensure_ascii=False, indent=1)
+
+              for icon in used_icons:
+                  gh("release", "upload", TAG, os.path.join(WORK, "icons", icon), "--clobber")
+              for a in assets:
+                  if a["name"].startswith("icon_") and a["name"] not in used_icons:
+                      gh("release", "delete-asset", TAG, a["name"], "-y", check=False)
+              gh("release", "upload", TAG, WORK + "/catalogo.json", "--clobber")
+              print("Catálogo actualizado con %d aplicaciones." % len(entries))
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
