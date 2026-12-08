@@ -259,7 +259,7 @@ jobs:
                       old_by_file[e.get("file")] = e
 
               aapt2 = None
-              best = {}
+              entries_all = []
               failures = 0
               for a in apk_assets:
                   name = a["name"]
@@ -272,11 +272,7 @@ jobs:
                       entry = dict(prev)
                       entry["downloads"] = downloads
                       entry["added"] = a.get("createdAt", "")
-                      pkg = entry["package"]
-                      if pkg in best and best[pkg]["versionCode"] >= entry["versionCode"]:
-                          print("AVISO: %s es una versión más antigua de %s, se ignora." % (name, pkg))
-                          continue
-                      best[pkg] = entry
+                      entries_all.append(entry)
                       print("= %s sin cambios (%s descargas)" % (name, downloads))
                       continue
 
@@ -294,16 +290,13 @@ jobs:
                       failures += 1
                       continue
                   pkg = data["package"]
-                  if pkg in best and best[pkg]["versionCode"] >= data["versionCode"]:
-                      print("AVISO: %s es una versión más antigua de %s, se ignora. Bórrala de la release." % (name, pkg))
-                      continue
                   icon_name = None
                   try:
                       with zipfile.ZipFile(path) as zf:
                           found = choose_icon(zf, data["icons"])
                           if found:
                               raw, ext = found
-                              icon_name = "icon_%s%s" % (pkg, ext)
+                              icon_name = "icon_%s%s" % (re.sub(r"[^A-Za-z0-9._-]", "_", os.path.splitext(name)[0]), ext)
                               with open(os.path.join(WORK, "icons", icon_name), "wb") as f:
                                   f.write(raw)
                   except Exception as e:
@@ -320,7 +313,7 @@ jobs:
                           source = "play"
                       elif play is None:
                           print("   No se pudo comprobar Google Play para %s; se deja en la tienda." % pkg)
-                  best[pkg] = {
+                  entries_all.append({
                       "package": pkg,
                       "label": data["label"],
                       "versionName": data["versionName"],
@@ -332,10 +325,16 @@ jobs:
                       "downloads": downloads,
                       "source": source,
                       "stamp": stamp,
-                  }
+                  })
                   print("OK: %s -> %s %s (%s) [%s]" % (name, data["label"], data["versionName"], pkg, source))
 
-              entries = sorted(best.values(), key=lambda e: e["label"].lower())
+              entries = sorted(entries_all, key=lambda e: e["label"].lower())
+              by_pkg = {}
+              for e in entries:
+                  by_pkg.setdefault(e["package"], []).append(e["file"])
+              for p, files in by_pkg.items():
+                  if len(files) > 1:
+                      print("AVISO: varias versiones de %s en la tienda: %s" % (p, ", ".join(files)))
               used_icons = set(e["icon"] for e in entries if e["icon"])
               for pkg_old_icon in glob.glob(WORK + "/icons/*"):
                   if os.path.basename(pkg_old_icon) not in used_icons:
