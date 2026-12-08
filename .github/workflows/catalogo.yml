@@ -38,6 +38,8 @@ jobs:
           import re
           import subprocess
           import sys
+          import urllib.error
+          import urllib.request
           import zipfile
 
           try:
@@ -208,14 +210,36 @@ jobs:
               return None
 
 
+          def is_mod(file_name):
+              """Un archivo cuyo nombre lleva MOD (por ejemplo Spotify_MOD_v1.apk) se queda siempre en la tienda."""
+              stem = os.path.splitext(file_name)[0]
+              return re.search(r"(^|[._\-\s])mod([._\-\s]|$)", stem, re.I) is not None
+
+
+          def on_play_store(pkg):
+              """True si la app tiene ficha en Google Play, False si no existe, None si no se pudo saber."""
+              url = "https://play.google.com/store/apps/details?id=%s&hl=es" % pkg
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"})
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      return r.status == 200
+              except urllib.error.HTTPError as e:
+                  return False if e.code == 404 else None
+              except Exception:
+                  return None
+
+
           def main():
               info = json.loads(gh("release", "view", TAG, "--json", "assets").stdout)
               assets = info["assets"]
+              asset_names = set(a["name"] for a in assets)
               apk_assets = sorted(
                   [a for a in assets if a["name"].lower().endswith(".apk")],
                   key=lambda a: a["name"].lower(),
               )
-              firma = "v3|" + "|".join("%s:%s:%s" % (a["name"], a["size"], a.get("updatedAt", "")) for a in apk_assets)
+              firma = "v4|" + "|".join(
+                  "%s:%s:%s:%s" % (a["name"], a["size"], a.get("updatedAt", ""), a.get("downloadCount", 0)) for a in apk_assets
+              )
 
               old = None
               r = gh("release", "download", TAG, "--pattern", "catalogo.json", "--dir", WORK, "--clobber", check=False)
@@ -229,11 +253,35 @@ jobs:
                   print("Sin cambios en las aplicaciones. No hace falta regenerar el catálogo.")
                   return
 
-              aapt2 = find_aapt2()
+              old_by_file = {}
+              if old and not FORCE:
+                  for e in old.get("apps", []):
+                      old_by_file[e.get("file")] = e
+
+              aapt2 = None
               best = {}
               failures = 0
               for a in apk_assets:
                   name = a["name"]
+                  stamp = "%s:%s" % (a["size"], a.get("updatedAt", ""))
+                  downloads = int(a.get("downloadCount", 0) or 0)
+
+                  # Si el archivo no ha cambiado, reutilizamos lo que ya sabiamos (sin volver a descargarlo)
+                  prev = old_by_file.get(name)
+                  if prev and prev.get("stamp") == stamp and "source" in prev and (not prev.get("icon") or prev["icon"] in asset_names):
+                      entry = dict(prev)
+                      entry["downloads"] = downloads
+                      entry["added"] = a.get("createdAt", "")
+                      pkg = entry["package"]
+                      if pkg in best and best[pkg]["versionCode"] >= entry["versionCode"]:
+                          print("AVISO: %s es una versión más antigua de %s, se ignora." % (name, pkg))
+                          continue
+                      best[pkg] = entry
+                      print("= %s sin cambios (%s descargas)" % (name, downloads))
+                      continue
+
+                  if aapt2 is None:
+                      aapt2 = find_aapt2()
                   gh("release", "download", TAG, "--pattern", name, "--dir", WORK + "/apks", "--clobber")
                   path = os.path.join(WORK, "apks", name)
                   try:
@@ -261,6 +309,17 @@ jobs:
                   except Exception as e:
                       print("AVISO: sin icono para %s (%s)" % (name, e))
                       icon_name = None
+
+                  # Origen: las que existen en Google Play se instalan desde Play, salvo las marcadas como MOD
+                  source = "repo"
+                  if is_mod(name):
+                      print("   %s lleva MOD: se queda en la tienda." % name)
+                  else:
+                      play = on_play_store(pkg)
+                      if play is True:
+                          source = "play"
+                      elif play is None:
+                          print("   No se pudo comprobar Google Play para %s; se deja en la tienda." % pkg)
                   best[pkg] = {
                       "package": pkg,
                       "label": data["label"],
@@ -270,14 +329,22 @@ jobs:
                       "size": a["size"],
                       "icon": icon_name,
                       "added": a.get("createdAt", ""),
+                      "downloads": downloads,
+                      "source": source,
+                      "stamp": stamp,
                   }
-                  print("OK: %s -> %s %s (%s)" % (name, data["label"], data["versionName"], pkg))
+                  print("OK: %s -> %s %s (%s) [%s]" % (name, data["label"], data["versionName"], pkg, source))
 
               entries = sorted(best.values(), key=lambda e: e["label"].lower())
               used_icons = set(e["icon"] for e in entries if e["icon"])
               for pkg_old_icon in glob.glob(WORK + "/icons/*"):
                   if os.path.basename(pkg_old_icon) not in used_icons:
                       os.remove(pkg_old_icon)
+
+              play_list = [e["label"] for e in entries if e.get("source") == "play"]
+              if play_list:
+                  print("Clasificadas como apps oficiales de Google Play: " + ", ".join(play_list))
+                  print("(Si alguna es en realidad una version MOD, ponle MOD en el nombre del archivo, por ejemplo Nombre_MOD.apk)")
 
               # Memoria: apps que alguna vez estuvieron en la tienda y ya no estan
               current = set(e["package"] for e in entries)
@@ -309,7 +376,9 @@ jobs:
                   json.dump(catalog, f, ensure_ascii=False, indent=1)
 
               for icon in used_icons:
-                  gh("release", "upload", TAG, os.path.join(WORK, "icons", icon), "--clobber")
+                  local = os.path.join(WORK, "icons", icon)
+                  if os.path.exists(local):
+                      gh("release", "upload", TAG, local, "--clobber")
               for a in assets:
                   if a["name"].startswith("icon_") and a["name"] not in used_icons:
                       gh("release", "delete-asset", TAG, a["name"], "-y", check=False)
